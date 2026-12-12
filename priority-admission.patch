@@ -24,7 +24,7 @@ carries the priority the admitting HandlerReq held (or the ServeDoneEvent
 built from it), and a release that finds no such bucket panics naming the
 model and priority.
 ---
- config-schema.json                            |   6 +
+ docs/config-schema.json                            |   6 +
  docs/config.example.yaml                      |  14 +
  docs/kb/guides/routing/capacity-and-queues.md |  46 ++-
  internal/config/model_config.go               |   3 +
@@ -42,11 +42,11 @@ model and priority.
  create mode 100644 internal/server/priority.go
  create mode 100644 internal/server/priority_test.go
 
-diff --git a/config-schema.json b/config-schema.json
-index b170f7d..f483429 100644
---- a/config-schema.json
-+++ b/config-schema.json
-@@ -580,6 +580,12 @@
+diff --git a/docs/config-schema.json b/docs/config-schema.json
+index 0e6a25e..413b89b 100644
+--- a/docs/config-schema.json
++++ b/docs/config-schema.json
+@@ -1021,6 +1021,12 @@
                          "default": 0,
                          "description": "Overrides allowed number of active parallel requests to a model. 0 uses internal default of 10. >0 overrides default. Requests exceeding limit get HTTP 429."
                      },
@@ -60,10 +60,10 @@ index b170f7d..f483429 100644
                          "type": "boolean",
                          "description": "Overrides the global sendLoadingState for this model. Ommitting this property will use the global setting."
 diff --git a/docs/config.example.yaml b/docs/config.example.yaml
-index 5a7bb49..1583447 100644
+index f8369b4..b23a8f8 100644
 --- a/docs/config.example.yaml
 +++ b/docs/config.example.yaml
-@@ -537,6 +537,20 @@ models:
+@@ -619,6 +619,20 @@ models:
      # - recommended to be omitted and the default used
      concurrencyLimit: 0
  
@@ -85,7 +85,7 @@ index 5a7bb49..1583447 100644
      # - optional, default: undefined (use global setting)
      sendLoadingState: false
 diff --git a/docs/kb/guides/routing/capacity-and-queues.md b/docs/kb/guides/routing/capacity-and-queues.md
-index e29b113..d874869 100644
+index a00187f..7a92327 100644
 --- a/docs/kb/guides/routing/capacity-and-queues.md
 +++ b/docs/kb/guides/routing/capacity-and-queues.md
 @@ -1,10 +1,10 @@
@@ -96,7 +96,7 @@ index e29b113..d874869 100644
  category: guides
 -tags: [routing, queue, capacity, concurrency, concurrency-limit, max-concurrent-requests, global-concurrency-limit, rate-limit]
 -config_keys: [routing, models.*.concurrencyLimit, globalConcurrencyLimit]
--updated: 2026-09-10
+-updated: 2026-11-04
 +tags: [routing, queue, capacity, concurrency, concurrency-limit, priority-concurrency-limit, max-concurrent-requests, global-concurrency-limit, rate-limit]
 +config_keys: [routing, models.*.concurrencyLimit, models.*.priorityConcurrencyLimit, globalConcurrencyLimit]
 +updated: 2026-11-26
@@ -149,10 +149,10 @@ index e29b113..d874869 100644
  
  `globalConcurrencyLimit` is a top-level setting, separate from
 diff --git a/internal/config/model_config.go b/internal/config/model_config.go
-index 0152ef8..3cdd6cc 100644
+index 65d77bc..3883f87 100644
 --- a/internal/config/model_config.go
 +++ b/internal/config/model_config.go
-@@ -156,6 +156,9 @@ type ModelConfig struct {
+@@ -160,6 +160,9 @@ type ModelConfig struct {
  	// Limit concurrency of HTTP requests to process
  	ConcurrencyLimit int `yaml:"concurrencyLimit"`
  
@@ -163,7 +163,7 @@ index 0152ef8..3cdd6cc 100644
  	Filters ModelFilters `yaml:"filters"`
  
 diff --git a/internal/config/model_config_test.go b/internal/config/model_config_test.go
-index cabf3d2..0045cf8 100644
+index 0a0c8be..ead75db 100644
 --- a/internal/config/model_config_test.go
 +++ b/internal/config/model_config_test.go
 @@ -73,6 +73,26 @@ models:
@@ -194,10 +194,10 @@ index cabf3d2..0045cf8 100644
  	if ComfyUIModelID != "comfyui_auto" {
  		t.Fatalf("ComfyUIModelID=%q want comfyui_auto", ComfyUIModelID)
 diff --git a/internal/router/base.go b/internal/router/base.go
-index 49d8620..a56377d 100644
+index 2154d97..c08b18b 100644
 --- a/internal/router/base.go
 +++ b/internal/router/base.go
-@@ -228,7 +228,7 @@ func (b *baseRouter) GrantError(req scheduler.HandlerReq, err error) {
+@@ -234,7 +234,7 @@ func (b *baseRouter) GrantError(req scheduler.HandlerReq, err error) {
  // the router would never again be willing to evict this model.
  func (b *baseRouter) GrantServe(req scheduler.HandlerReq, modelID string) bool {
  	p := b.processes[modelID]
@@ -206,13 +206,14 @@ index 49d8620..a56377d 100644
  }
  
  // StopProcesses implements scheduler.Effects, stopping the named processes in
-@@ -261,11 +261,11 @@ func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
+@@ -267,12 +267,12 @@ func (b *baseRouter) StopProcesses(timeout time.Duration, ids []string) {
  // The select on shutdownCtx.Done() is a release valve: if the router is
  // already shutting down, nobody is reading serveDoneCh, so we drop the
  // notification rather than blocking the HTTP goroutine forever.
 -func (b *baseRouter) trackedServe(modelID string, p process.Process) http.HandlerFunc {
 +func (b *baseRouter) trackedServe(modelID string, p process.Process, priority int) http.HandlerFunc {
  	return func(w http.ResponseWriter, r *http.Request) {
+ 		setLocalHint(r, p)
  		defer func() {
  			select {
 -			case b.serveDoneCh <- scheduler.ServeDoneEvent{ModelID: modelID}:
@@ -220,7 +221,7 @@ index 49d8620..a56377d 100644
  			case <-b.shutdownCtx.Done():
  			}
  		}()
-@@ -558,8 +558,9 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+@@ -585,8 +585,9 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
  	}
  
  	hr := scheduler.HandlerReq{
@@ -233,11 +234,11 @@ index 49d8620..a56377d 100644
  		// alive and consuming. grant() relies on this to avoid handing a
  		// handleFunc to a cancelled waiter and leaking the inFlight count.
 diff --git a/internal/router/base_test.go b/internal/router/base_test.go
-index 95f164c..e269a46 100644
+index 02b18b3..e6c85aa 100644
 --- a/internal/router/base_test.go
 +++ b/internal/router/base_test.go
-@@ -835,3 +835,59 @@ func TestBaseRouter_Shutdown_StopsAllProcesses(t *testing.T) {
- 		t.Errorf("second Shutdown returned nil, want error")
+@@ -936,3 +936,59 @@ func TestBaseRouter_SetsLocalHint(t *testing.T) {
+ 		t.Errorf("hint = %+v, want local vllm", *h)
  	}
  }
 +
@@ -297,7 +298,7 @@ index 95f164c..e269a46 100644
 +	}
 +}
 diff --git a/internal/router/scheduler/fifo.go b/internal/router/scheduler/fifo.go
-index ea7d7f7..03ed40e 100644
+index 2bb0799..7a47ca6 100644
 --- a/internal/router/scheduler/fifo.go
 +++ b/internal/router/scheduler/fifo.go
 @@ -25,6 +25,72 @@ type activeSwap struct {
@@ -373,17 +374,19 @@ index ea7d7f7..03ed40e 100644
  // FIFO is the default scheduler. Requests are handled in a first-in, first-out order.
  // To reduce swapping requests for a model that is already running will be handled
  // immediately by the running process.
-@@ -41,11 +107,12 @@ type FIFO struct {
+@@ -41,12 +107,13 @@ type FIFO struct {
  	cfg     config.FifoConfig
  	effects Effects
  
 -	limits   map[string]int
+-	costs    map[string]int64
 -	active   map[string]*activeSwap
 -	reserved map[string]int
 -	inFlight map[string]int
 -	queued   []HandlerReq
 +	limits         map[string]int
 +	priorityLimits map[string]int
++	costs          map[string]int64
 +	active         map[string]*activeSwap
 +	reserved       map[string]*reservations
 +	inFlight       map[string]int
@@ -391,14 +394,15 @@ index ea7d7f7..03ed40e 100644
  
  	nextGeneration uint64
  }
-@@ -55,24 +122,29 @@ type FIFO struct {
+@@ -56,6 +123,7 @@ type FIFO struct {
  // when set to a value greater than zero.
  func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.FifoConfig, models map[string]config.ModelConfig, eff Effects) *FIFO {
  	limits := make(map[string]int, len(models))
 +	priorityLimits := make(map[string]int, len(models))
+ 	costs := make(map[string]int64, len(models))
  	for id, mc := range models {
- 		limit := defaultConcurrencyLimit
- 		if mc.ConcurrencyLimit > 0 {
+ 		costs[id] = mc.EvictCost
+@@ -64,6 +132,9 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
  			limit = mc.ConcurrencyLimit
  		}
  		limits[id] = limit
@@ -408,29 +412,25 @@ index ea7d7f7..03ed40e 100644
  	}
  
  	return &FIFO{
--		name:     name,
--		logger:   logger,
--		planner:  planner,
--		cfg:      cfg,
--		effects:  eff,
+@@ -72,11 +143,12 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
+ 		planner:  planner,
+ 		cfg:      cfg,
+ 		effects:  eff,
 -		limits:   limits,
+-		costs:    costs,
 -		active:   make(map[string]*activeSwap),
 -		reserved: make(map[string]int),
 -		inFlight: make(map[string]int),
-+		name:           name,
-+		logger:         logger,
-+		planner:        planner,
-+		cfg:            cfg,
-+		effects:        eff,
 +		limits:         limits,
 +		priorityLimits: priorityLimits,
++		costs:          costs,
 +		active:         make(map[string]*activeSwap),
 +		reserved:       make(map[string]*reservations),
 +		inFlight:       make(map[string]int),
  	}
  }
  
-@@ -158,7 +230,7 @@ func (s *FIFO) OnCancel(req HandlerReq) {
+@@ -162,7 +234,7 @@ func (s *FIFO) OnCancel(req HandlerReq) {
  		for _, q := range s.queued {
  			if q.Respond == req.Respond {
  				removed = true
@@ -439,7 +439,7 @@ index ea7d7f7..03ed40e 100644
  				continue
  			}
  			kept = append(kept, q)
-@@ -172,7 +244,7 @@ func (s *FIFO) OnCancel(req HandlerReq) {
+@@ -176,7 +248,7 @@ func (s *FIFO) OnCancel(req HandlerReq) {
  		for _, w := range sw.waiters {
  			if w.Respond == req.Respond {
  				removed = true
@@ -448,7 +448,7 @@ index ea7d7f7..03ed40e 100644
  				continue
  			}
  			filtered = append(filtered, w)
-@@ -214,7 +286,7 @@ func (s *FIFO) OnSwapDone(ev SwapDone) {
+@@ -218,7 +290,7 @@ func (s *FIFO) OnSwapDone(ev SwapDone) {
  // have evicted this (now-idle) process can now proceed.
  func (s *FIFO) OnServeDone(ev ServeDoneEvent) {
  	s.inFlight[ev.ModelID]--
@@ -457,7 +457,7 @@ index ea7d7f7..03ed40e 100644
  	if s.inFlight[ev.ModelID] <= 0 {
  		delete(s.inFlight, ev.ModelID)
  		s.drainQueue()
-@@ -297,14 +369,14 @@ func (s *FIFO) grantHandler(req HandlerReq, modelID string) {
+@@ -328,14 +400,14 @@ func (s *FIFO) grantHandler(req HandlerReq, modelID string) {
  	if s.effects.GrantServe(req, modelID) {
  		s.inFlight[modelID]++
  	} else {
@@ -474,7 +474,7 @@ index ea7d7f7..03ed40e 100644
  	s.effects.GrantError(req, err)
  }
  
-@@ -312,17 +384,31 @@ func (s *FIFO) grantError(req HandlerReq, err error) {
+@@ -343,17 +415,31 @@ func (s *FIFO) grantError(req HandlerReq, err error) {
  // one future serving slot until they serve, cancel while waiting, or receive a
  // post-admission error.
  func (s *FIFO) admit(req HandlerReq) bool {
@@ -508,7 +508,7 @@ index ea7d7f7..03ed40e 100644
  func (s *FIFO) rejectAdmission(req HandlerReq, err error) {
  	sendAdmission(req, err)
  }
-@@ -352,12 +438,13 @@ func reqDone(req HandlerReq) <-chan struct{} {
+@@ -383,12 +469,13 @@ func reqDone(req HandlerReq) <-chan struct{} {
  	return req.Ctx.Done()
  }
  
@@ -528,7 +528,7 @@ index ea7d7f7..03ed40e 100644
  	}
  }
 diff --git a/internal/router/scheduler/fifo_test.go b/internal/router/scheduler/fifo_test.go
-index 0e80997..65d2096 100644
+index 26c5aa8..51ba720 100644
 --- a/internal/router/scheduler/fifo_test.go
 +++ b/internal/router/scheduler/fifo_test.go
 @@ -5,6 +5,7 @@ import (
@@ -595,8 +595,8 @@ index 0e80997..65d2096 100644
  }
  
  func TestFIFO_FastPath(t *testing.T) {
-@@ -1011,3 +1039,282 @@ func TestFIFO_ConcurrencyLimit_CancelledQueuedWaiterReleasesReservation(t *testi
- 		t.Fatalf("queue len=%d want 1 after cancel and retry", got)
+@@ -1080,3 +1108,282 @@ func TestFIFO_Evictions(t *testing.T) {
+ 		t.Errorf("Evictions must not start or stop anything")
  	}
  }
 +
@@ -879,10 +879,10 @@ index 0e80997..65d2096 100644
 +	assertAdmitted(t, r)
 +}
 diff --git a/internal/router/scheduler/scheduler.go b/internal/router/scheduler/scheduler.go
-index d1482ff..b2aeabc 100644
+index e69a3e4..10defcc 100644
 --- a/internal/router/scheduler/scheduler.go
 +++ b/internal/router/scheduler/scheduler.go
-@@ -112,8 +112,13 @@ func New(conf config.Config, name string, logger *logmon.Monitor, planner Swappe
+@@ -129,8 +129,13 @@ func New(conf config.Config, name string, logger *logmon.Monitor, planner Swappe
  
  // HandlerReq is one in-flight ServeHTTP request waiting for a routing decision.
  type HandlerReq struct {
@@ -898,7 +898,7 @@ index d1482ff..b2aeabc 100644
  	Admit      chan error
  	Respond    chan HandlerResp
  	PositionCh chan int
-@@ -135,5 +140,6 @@ type SwapDone struct {
+@@ -152,5 +157,6 @@ type SwapDone struct {
  
  // ServeDoneEvent is reported when a tracked ServeHTTP handler returns.
  type ServeDoneEvent struct {
@@ -1220,10 +1220,10 @@ index 0000000..1922e5e
 +	})
 +}
 diff --git a/internal/server/server.go b/internal/server/server.go
-index e363756..a784cec 100644
+index 3b43d1e..2f0d4bf 100644
 --- a/internal/server/server.go
 +++ b/internal/server/server.go
-@@ -380,6 +380,7 @@ func (s *Server) routes() {
+@@ -424,6 +424,7 @@ func (s *Server) routes() {
  		CreateInflightMiddleware(s.inflight, s.cfg),
  		CreateFilterMiddleware(s.cfg),
  		CreateFormFilterMiddleware(s.cfg),
@@ -1232,7 +1232,7 @@ index e363756..a784cec 100644
  	)
  	modelChain := chain.New(modelMWs...)
 diff --git a/internal/swaputil/http.go b/internal/swaputil/http.go
-index 59fa426..1d4a70f 100644
+index 22222ef..d644409 100644
 --- a/internal/swaputil/http.go
 +++ b/internal/swaputil/http.go
 @@ -30,6 +30,9 @@ type ReqContextData struct {
@@ -1246,5 +1246,5 @@ index 59fa426..1d4a70f 100644
  	// while processing. The metrics middleware copies it into ActivityLogEntry.
  	Metadata map[string]string
 -- 
-2.56.0
+2.56.1
 
