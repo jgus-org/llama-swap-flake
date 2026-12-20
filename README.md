@@ -5,9 +5,9 @@ A Nix flake that provides [llama-swap](https://github.com/mostlygeek/llama-swap)
 ## Outputs
 
 - `packages.<system>.llama-swap` — nixpkgs' minimal llama-swap package with both additions applied, providing `bin/llama-swap`. `packages.<system>.default` is the same.
-- `checks.<system>.llama-swap` — the same package; building it is the check.
+- `checks.<system>.formatting` and `formatter.<system>` — this repository's own files.
 
-Both are published for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`; there is no `x86_64-darwin` attribute.
+The packages and maintenance outputs are published for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`; there is no `x86_64-darwin` attribute.
 
 ```sh
 nix build .#llama-swap
