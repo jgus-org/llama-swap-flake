@@ -1,5 +1,5 @@
 {
-  description = "llama-swap with ready-only observability forwarding and a priority-shaped concurrency limit";
+  description = "llama-swap with ready-only observability forwarding, a priority-shaped concurrency limit, and per-alias upstream model names";
 
   inputs = {
     flake-lib.url = "github:jgus-org/flake-lib/v1";
@@ -30,6 +30,7 @@
             patches = (old.patches or [ ]) ++ [
               ./observability.patch
               ./priority-admission.patch
+              ./upstream-model-names.patch
             ];
           });
         };
