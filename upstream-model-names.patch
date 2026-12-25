@@ -1,0 +1,86 @@
+--- a/internal/config/filters.go
++++ b/internal/config/filters.go
+@@ -29,6 +29,11 @@
+ 	// Keys ending in "?" are set-if-undefined, as in SetParams.
+ 	// Protected params (like "model") cannot be set.
+ 	SetParamsByID map[string]map[string]any `yaml:"setParamsByID"`
++
++	// UpstreamModelNames maps requested model IDs to the model name to send
++	// upstream instead of the model's useModelName. A per-alias name picks a
++	// different upstream identity for one loaded model, e.g. a LoRA adapter.
++	UpstreamModelNames map[string]string `yaml:"upstreamModelNames"`
+ }
+ 
+ // SanitizedStripParams returns a sorted list of parameters to strip,
+--- a/internal/server/filters.go
++++ b/internal/server/filters.go
+@@ -45,6 +45,7 @@
+ 				next.ServeHTTP(w, r)
+ 				return
+ 			}
++			useModelName = upstreamModelName(filters, data.Model, useModelName)
+ 
+ 			body, err := io.ReadAll(r.Body)
+ 			if err != nil {
+@@ -90,11 +91,16 @@
+ 				return
+ 			}
+ 
+-			useModelName, _, ok := resolveFilters(cfg, data.Model)
+-			if !ok || useModelName == "" {
++			useModelName, filters, ok := resolveFilters(cfg, data.Model)
++			if !ok {
+ 				next.ServeHTTP(w, r)
+ 				return
+ 			}
++			useModelName = upstreamModelName(filters, data.Model, useModelName)
++			if useModelName == "" {
++				next.ServeHTTP(w, r)
++				return
++			}
+ 
+ 			updated, err := swaputil.ReplaceRequestModel(r, data.Model, useModelName)
+ 			if err != nil {
+@@ -124,6 +130,13 @@
+ 	return "", config.Filters{}, false
+ }
+ 
++func upstreamModelName(f config.Filters, requested string, useModelName string) string {
++	if name, found := f.UpstreamModelNames[requested]; found && name != "" {
++		return name
++	}
++	return useModelName
++}
++
+ // applyFilters rewrites the JSON body in place. Order matches the legacy
+ // ProxyManager: useModelName, stripParams, setParams, then setParamsByID (which
+ // can override setParams).
+--- a/internal/server/filters_test.go
++++ b/internal/server/filters_test.go
+@@ -174,6 +174,26 @@
+ 		}
+ 	})
+ 
++	t.Run("upstreamModelName prefers a per-alias name", func(t *testing.T) {
++		f := config.Filters{
++			UpstreamModelNames: map[string]string{
++				"m:unbound": "unbound-rank8",
++			},
++		}
++		if got := upstreamModelName(f, "m:unbound", "m"); got != "unbound-rank8" {
++			t.Errorf("upstreamModelName = %q, want unbound-rank8", got)
++		}
++		if got := upstreamModelName(f, "m", "m"); got != "m" {
++			t.Errorf("upstreamModelName = %q, want m", got)
++		}
++		if got := upstreamModelName(f, "m:unbound", ""); got != "unbound-rank8" {
++			t.Errorf("upstreamModelName = %q, want unbound-rank8", got)
++		}
++		if got := upstreamModelName(config.Filters{}, "m:unbound", ""); got != "" {
++			t.Errorf("upstreamModelName = %q, want empty", got)
++		}
++	})
++
+ 	t.Run("setParamsByID overrides setParams", func(t *testing.T) {
+ 		f := config.Filters{
+ 			SetParams:     map[string]any{"top_p": 0.5},
